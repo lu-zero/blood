@@ -1403,6 +1403,77 @@ pub fn std.sys.which(prog: str, mode: std.sys.WhichMode) -> Option<str> needs { 
     std.sys.which_for(std.path.host_flavor(), prog, mode)
 }
 
+/// Whether a path exists on the active filesystem (any file kind, following symlinks).
+priv fn which_path_exists(cand: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.stat(cand)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Whether `prog` carries a path separator on either flavor.
+priv fn which_has_sep(prog: str) -> bool {
+    std.text.find_byte_in(prog, 0u64, prog.len, 47u8) < prog.len
+        || std.text.find_byte_in(prog, 0u64, prog.len, 92u8) < prog.len
+}
+
+/// Locates an existing candidate for `prog` that [[std.sys.which_for]] refuses because it is
+/// not an executable file (missing execute permission, or a directory). Searches in the same
+/// order as `which_for`: an explicit path as given, then absolute `PATH` entries. Returns the
+/// first existing candidate, or `None`.
+pub fn std.sys.which_not_executable_for(flavor: std.path.PathFlavor, prog: str, mode: std.sys.WhichMode) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if prog.len == 0u64 || std.text.find_byte_in(prog, 0u64, prog.len, 0u8) < prog.len { return Option.None }
+    if which_has_sep(prog) || std.path.is_abs_in(flavor, prog) {
+        let names: Vec<str> = match flavor {
+            std.path.PathFlavor.Windows => [prog.clone(), "${prog}.exe", "${prog}.com"],
+            _ => [prog.clone()],
+        };
+        for ni in 0u64..names.len() {
+            let cand: str = names[ni].clone()
+            if std.sys.which_for(flavor, cand, mode) is Option.Some { continue }
+            if which_path_exists(cand) { return Option.Some(cand) }
+        }
+        return Option.None
+    }
+    match flavor {
+        std.path.PathFlavor.Posix => {
+            let path_raw: str = which_env_nonempty("PATH") ?? ""
+            let dirs: Vec<str> = std.path.split_paths_in(std.path.PathFlavor.Posix, path_raw)
+            for i in 0u64..dirs.len() {
+                let dir: str = dirs[i]
+                if !std.path.is_abs_in(std.path.PathFlavor.Posix, dir) { continue }
+                let cand: str = std.path.join_in(std.path.PathFlavor.Posix, dir, prog)
+                if std.sys.which_for(std.path.PathFlavor.Posix, cand, mode) is Option.Some { continue }
+                if which_path_exists(cand) { return Option.Some(cand) }
+            }
+            Option.None
+        }
+        std.path.PathFlavor.Windows => {
+            let path_raw: str = match which_env_nonempty("PATH") {
+                Option.Some(v) => v,
+                Option.None => which_env_nonempty("Path") ?? "",
+            };
+            let dirs: Vec<str> = std.path.split_paths_in(std.path.PathFlavor.Windows, path_raw)
+            for i in 0u64..dirs.len() {
+                let dir: str = dirs[i]
+                if !std.path.is_abs_in(std.path.PathFlavor.Windows, dir) { continue }
+                for ext in [".exe", ".com", ""] {
+                    let cand: str = std.path.join_in(std.path.PathFlavor.Windows, dir, "${prog}${ext}")
+                    if std.sys.which_for(std.path.PathFlavor.Windows, cand, mode) is Option.Some { continue }
+                    if which_path_exists(cand) { return Option.Some(cand) }
+                }
+            }
+            Option.None
+        }
+    }
+}
+
+/// Locates an existing candidate for `prog` that [[std.sys.which]] refuses because it is not an
+/// executable file, for the host target's [[std.path.host_flavor]].
+pub fn std.sys.which_not_executable(prog: str, mode: std.sys.WhichMode) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which_not_executable_for(std.path.host_flavor(), prog, mode)
+}
+
 /// Builds a shell command for `script` under `flavor`:
 /// - POSIX: `/bin/sh -c -- <script>`.
 /// - Windows: fully-qualified `%ComSpec%` (falling back to fully-qualified

@@ -5187,3 +5187,16 @@ test "SIGTERM on a multithreaded batch parent kills the child process group and 
     assert child_dead
     assert gc_dead
 }
+
+test "which_not_executable reports an existing non-executable path that which refuses" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = std.os.temp_dir("/tmp", "blood-which-noexec")?
+        defer { std.os.remove_all(root) ?? () }
+        let bad = std.path.join(root.clone(), "blood-noexec")
+        std.sys.Fs.write(bad.clone(), std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let flavor = std.path.host_flavor()
+        assert std.sys.which_for(flavor, bad.clone(), std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_not_executable_for(flavor, bad.clone(), std.sys.WhichMode.BinaryOnly) is Option.Some { value } && value == bad
+        assert std.sys.which_not_executable_for(flavor, std.path.join(root, "missing"), std.sys.WhichMode.BinaryOnly) is Option.None
+    }
+}

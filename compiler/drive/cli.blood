@@ -896,6 +896,92 @@ priv fn drive_route_fmt(mut disk: blood.drive_core.Disk, args: Vec<str>, default
     drive_route_with_db_origin(mut disk, args, default_db, identity, default_format, false)
 }
 
+/// Locate the `blood-<verb>` applet on `PATH`, refusing scripts on Windows and relative `PATH`
+/// entries via [[std.sys.which]]. Returns `.None` when no executable applet exists so the caller
+/// emits its normal `unknown command` refusal.
+pub fn external_applet_path(verb: str) -> Option<str> needs { std.os.Libc } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        std.sys.which("blood-$verb", std.sys.WhichMode.BinaryOnly)
+    }
+}
+
+/// First existing `blood-<verb>` candidate on `PATH` that [[external_applet_path]] refuses
+/// because it is not an executable file, so the CLI can report why the applet did not run.
+pub fn external_applet_not_executable(verb: str) -> Option<str> needs { std.os.Libc } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        std.sys.which_not_executable("blood-$verb", std.sys.WhichMode.BinaryOnly)
+    }
+}
+
+/// Render the "applet exists but is not executable" refusal (exit 2, JSON when requested).
+priv fn external_applet_not_executable_output(
+    verb: str,
+    path: str,
+    format: blood.diag.RenderFormat,
+    color: std.sys.ColorMode,
+) -> DriveOutput {
+    let msg: str = "blood: cannot run 'blood-$verb': '$path' exists on PATH but is not executable"
+    let is_json: bool = format is blood.diag.RenderFormat.Json
+    let rendered: blood.diag.Rendered = if is_json {
+        let body: str = blood.drive_core.json_obj([
+            ("ok", "false"),
+            ("error", std.json.encode<str>("applet_not_executable")),
+            ("message", std.json.encode<str>(msg)),
+        ])
+        blood.diag.Rendered { text: "${body}\n", code: 2u8 }
+    } else {
+        blood.diag.Rendered { text: "${msg}\n", code: 2u8 }
+    }
+    DriveOutput {
+        rendered,
+        to_stdout: is_json,
+        color,
+        format,
+        profile: ProfileOutput.Off,
+        style_eligible: true,
+    }
+}
+
+/// Run `applet` with `operands`, inherited stdio, and the child's exit status. Leading driver
+/// globals (such as `--json` or `--db DIR`) stay with the driver and are not forwarded or wrapped
+/// around the applet's own output.
+pub fn run_external_applet(
+    applet: str,
+    operands: Vec<str>,
+    format: blood.diag.RenderFormat,
+    color: std.sys.ColorMode,
+) -> DriveOutput needs { std.os.Libc } {
+    let cmd = std.sys.command(applet)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    for a in operands { std.sys.arg(mut cmd, a) }
+    match try { provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? } } {
+        .Ok(out) => {
+            let raw: u32 = blood.drive_core.exit_code(out.status)
+            let code: u8 = if raw > 255u32 { 255u8 } else { raw.to_u8() }
+            DriveOutput {
+                rendered: blood.diag.Rendered { text: "", code },
+                to_stdout: false,
+                color,
+                format,
+                profile: ProfileOutput.Off,
+                style_eligible: false,
+            }
+        }
+        .Err(err) => DriveOutput {
+            rendered: blood.diag.Rendered {
+                text: "blood: cannot start '$applet': ${std.sys.IoKind.message(err.kind)}\n",
+                code: 2u8,
+            },
+            to_stdout: false,
+            color,
+            format,
+            profile: ProfileOutput.Off,
+            style_eligible: true,
+        },
+    }
+}
+
 priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<str>, default_db: str, identity: Option<blood.emit.BinaryIdentity>, default_format: blood.diag.RenderFormat, default_db_explicit: bool) -> DriveOutput needs { std.os.Libc } {
     let t_entry = blood.drive_core.clock_now_ns()
     let inv = try { parse_args(args, default_db, default_format)? } catch {
@@ -930,6 +1016,24 @@ priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<st
                     format,
                     profile: ProfileOutput.Off,
                     style_eligible: true,
+                }
+            }
+            if err is CliError.UnknownCommand { verb }
+                && retired_verb_hint(verb) is Option.None
+                && external_verb_name_ok(verb) {
+                match external_applet_path(verb.clone()) {
+                    Option.Some(applet) => {
+                        match external_verb_operands(args, verb) {
+                            Option.Some(operands) => return run_external_applet(applet, operands, format, color),
+                            Option.None => (),
+                        }
+                    }
+                    Option.None => {
+                        match external_applet_not_executable(verb.clone()) {
+                            Option.Some(path) => return external_applet_not_executable_output(verb.clone(), path, format, color),
+                            Option.None => (),
+                        }
+                    },
                 }
             }
             let code: u8 = if err is (CliError.HelpRequested | CliError.HelpAllRequested | CliError.VerbHelpRequested { .. }) { 0u8 } else { 2u8 }

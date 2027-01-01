@@ -1,0 +1,114 @@
+namespace blood.drive;
+
+priv fn ex_write_exec(path: str, body: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.write(path, std.bytes.of_str(body))?
+    }
+    let res = provide { std.sys.SystemProcess } {
+        std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", path.clone()]))?
+    }
+    assert blood.drive_core.exit_code(res.status) == 0u32
+}
+
+priv fn ex_read(path: str) -> str needs { std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.SystemFs } { std.sys.Fs.read_text(path)? }
+}
+
+priv fn ex_write_plain(path: str, body: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } { std.sys.Fs.write(path, std.bytes.of_str(body))? }
+}
+
+priv fn ex_drive(args: Vec<str>) -> DriveOutput needs { std.os.Libc } {
+    let disk = blood.drive_core.mem_files()
+    drive_route_fmt(mut disk, args, "st", Option<blood.emit.BinaryIdentity>.None, blood.diag.RenderFormat.Compact)
+}
+
+test "external verbs: name and operand helpers stay inside the blood- prefix" {
+    for w in ["loc", "tools", "a-b", "a_b", "A1", "x123"] { assert external_verb_name_ok(w) }
+    for w in [
+        "", "a/b", "a\\b", "../evil", ".hidden", "-x", "a.b", "a b", "é",
+        "12345678901234567890123456789012345678901234567890123456789012345",
+    ] {
+        assert !external_verb_name_ok(w)
+    }
+    match external_verb_operands(["--db", "show", "loc", "--x", "y"], "loc") {
+        Option.Some(v) => assert v == ["--x", "y"]
+        Option.None => assert false
+    }
+    assert external_verb_operands(["--db", "show", "loc", "--x"], "show") is Option.None
+    match external_verb_operands(["--json", "demo", "-h"], "demo") {
+        Option.Some(v) => assert v == ["-h"]
+        Option.None => assert false
+    }
+}
+
+test "external verbs: an applet runs with inherited stdio and the child's exit code" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "blood-applet")?
+        let marker = "$root/args.txt"
+        let applet = "$root/blood-demo"
+        ex_write_exec(applet, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '$marker'\nexit 7\n")?
+
+        let demo = run_external_applet(applet, ["one", "two"], blood.diag.RenderFormat.Compact, std.sys.ColorMode.Never)
+        assert demo.rendered.code == 7u8 && demo.rendered.text == "" && !demo.to_stdout
+        assert std.text.trim(ex_read(marker)?) == "one\ntwo"
+
+        let json_demo = run_external_applet(applet, ["-h"], blood.diag.RenderFormat.Json, std.sys.ColorMode.Never)
+        assert json_demo.rendered.code == 7u8 && json_demo.rendered.text == "" && json_demo.format is blood.diag.RenderFormat.Json
+        assert std.text.trim(ex_read(marker)?) == "-h"
+    }
+}
+
+test "external verbs: PATH lookup dispatches executable applets and reports non-executable ones" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "blood-applet-path")?
+        defer { std.os.remove_all(root) ?? () }
+        let bad_dir = "$root/bad"
+        let good_dir = "$root/good"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(bad_dir)?
+            std.sys.Fs.make_dir_all(good_dir)?
+        }
+        let marker = "$root/ran.txt"
+        ex_write_plain("$bad_dir/blood-demo", "#!/bin/sh\nexit 9\n")?
+        ex_write_exec("$good_dir/blood-demo", "#!/bin/sh\nprintf ran > '$marker'\nexit 5\n")?
+        ex_write_plain("$bad_dir/blood-noexec", "#!/bin/sh\nexit 9\n")?
+        let old_path = blood.drive_core.env_text("PATH")
+        blood.drive_core.host_setenv("PATH", "$bad_dir:$good_dir:$old_path")
+        defer blood.drive_core.host_setenv("PATH", old_path.clone())
+
+        assert external_applet_path("demo") is Option.Some { value } && value == "$good_dir/blood-demo"
+        let ran = ex_drive(["demo", "arg"])
+        assert ran.rendered.code == 5u8 && ran.rendered.text == ""
+        assert std.os.exists(marker)?
+
+        assert external_applet_path("noexec") is Option.None
+        assert external_applet_not_executable("noexec") is Option.Some { value } && value == "$bad_dir/blood-noexec"
+        let refused = ex_drive(["noexec"])
+        assert refused.rendered.code == 2u8 && !refused.to_stdout
+        assert refused.rendered.text.contains("blood-noexec")
+        assert refused.rendered.text.contains("$bad_dir/blood-noexec")
+        assert refused.rendered.text.contains("not executable")
+
+        let disk = blood.drive_core.mem_files()
+        let json = drive_route_fmt(mut disk, ["--json", "noexec"], "st", Option<blood.emit.BinaryIdentity>.None, blood.diag.RenderFormat.Compact)
+        assert json.rendered.code == 2u8 && json.to_stdout
+        assert json.rendered.text.contains("\"error\":\"applet_not_executable\"")
+    }
+}
+
+test "external verbs: built-ins and retired verbs keep precedence over applets" {
+    provide { std.os.Libc } {
+        assert external_applet_path("absentverb") is Option.None
+        let missing = ex_drive(["absentverb"])
+        assert missing.rendered.code == 2u8 && missing.rendered.text.contains("unknown command 'absentverb'")
+        let unsafe = ex_drive(["../evil"])
+        assert unsafe.rendered.code == 2u8 && unsafe.rendered.text.contains("unknown command")
+        let builtin = ex_drive(["guide", "list"])
+        assert builtin.rendered.code == 0u8
+        let retired = ex_drive(["edit"])
+        assert retired.rendered.code == 2u8 && retired.rendered.text.contains("retired")
+    }
+}

@@ -1441,6 +1441,50 @@ pub const HELP_GROUPS: [HelpGroup; 3] = [
     HelpGroup { title: "Reference", verbs: "guide" },
 ]
 
+/// Whether `word` is a safe external applet verb: ASCII letters, digits, `_`, or `-`, at most 64
+/// bytes. Refuses path separators, leading dots, NUL and flags so no verb can escape the `blood-`
+/// prefix or name an arbitrary file.
+pub fn external_verb_name_ok(word: str) -> bool {
+    if word.len() == 0u64 || word.len() > 64u64 || word.byte(0) == 45u8 { return false }
+    for i in 0u64..word.len() {
+        let b: u8 = word.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Leading global flags that take their value as the next argv token (see `parse_args`).
+priv const LEADING_VALUE_FLAGS: [str; 6] = [
+    "--db", "--slot", "--store-branch", "--color", "--format", "--self-profile-trace",
+]
+
+/// Operands after `verb` in `args`, for dispatching an unknown verb to `blood-<verb>`.
+/// Skips the same leading global flags as `parse_args` so a flag value equal to `verb` is never
+/// mistaken for the command word; `.None` when `verb` is not the command word.
+pub fn external_verb_operands(args: Vec<str>, verb: str) -> Option<Vec<str>> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == verb {
+            let out: Vec<str> = []
+            let j: u64 = i + 1u64
+            while j < args.len() { out.push(args[j].clone()); j = j + 1u64 }
+            return Option.Some(out)
+        }
+        let takes_value = false
+        for f in LEADING_VALUE_FLAGS { if f == tok { takes_value = true } }
+        if takes_value { i = i + 2u64; continue }
+        if tok.starts_with("-") { i = i + 1u64; continue }
+        return Option.None
+    }
+    Option.None
+}
+
 /// What replaces a retired verb (`edit`, `status`, `forge`, `key`, `daemon`); `None` otherwise.
 /// None of these verbs live in `VERB_SPECS`; `parse_args` rejects them with `UnknownCommand`, and
 /// rendering attaches the hint returned here.
@@ -1496,7 +1540,7 @@ pub fn cli_usage() -> str {
     for ev in EVERYDAY_VERBS { out.push("  ${help_column(ev.verb, 11)}${ev.blurb}\n") }
     out.push("\n")
     out.push("flags: --db DIR · --store-branch NAME · --json · --color WHEN · --no-color · --frozen · --self-profile · -V\n")
-    out.push("more:  blood <verb> -h · blood --help-all ($HELP_MORE_VERBS)\n")
+    out.push("more:  blood <verb> -h · blood --help-all ($HELP_MORE_VERBS) · unknown verbs → blood-<verb> on PATH\n")
     out.push("New to Blood? Run `blood guide` (language/CLI), `blood guide std` (stdlib cheat sheet), or `blood guide list` (all topics).\n")
     out.push("Upgrading? Run `blood rewrite --to VERSION` (Linux/macOS) or `blood guide upgrading`.\n")
     out

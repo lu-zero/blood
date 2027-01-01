@@ -122,6 +122,7 @@ test "guide: sticky writable base falls through only when absent, and symlinks f
 test "guide: overview lists upgrading" {
     let text = guide_text()
     assert text.contains("blood guide std|upgrading|list")
+    assert text.contains("Applets: blood <verb> runs blood-<verb>")
 }
 
 test "guide: std card highlights on TTY while keeping plain and JSON output verbatim" {
